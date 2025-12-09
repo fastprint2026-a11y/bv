@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Binance RSI Scanner — Very Oversold/Overbought (C)</title>
+<link rel="icon" href="data:;base64,iVBORw0KGgo=">
+<style>
+  :root{
+    --bg:#071018; --card:#0f1720; --muted:#94a3b8; --accent:#00d084; --danger:#ff6b6b;
+    --glass: rgba(255,255,255,0.03);
+  }
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:var(--bg);color:#e6eef8}
+  .wrap{max-width:1100px;margin:20px auto;padding:18px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px}
+  h1{font-size:18px;margin:0;color:var(--accent)}
+  .muted{color:var(--muted);font-size:13px}
+  .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border:1px solid rgba(255,255,255,0.03);padding:14px;border-radius:12px;margin-top:12px}
+  .controls{display:flex;gap:8px;flex-wrap:wrap}
+  select,input,button{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:8px 10px;border-radius:8px;color:inherit;font-size:14px}
+  button{cursor:pointer}
+  table{width:100%;border-collapse:collapse;margin-top:12px}
+  th,td{padding:10px;border-bottom:1px solid rgba(255,255,255,0.03);text-align:left;font-size:14px}
+  tr:hover{background:rgba(255,255,255,0.01)}
+  .status-oversold{color:var(--accent);font-weight:700}
+  .status-overbought{color:var(--danger);font-weight:700}
+  .badge{padding:6px 8px;border-radius:999px;background:rgba(255,255,255,0.02)}
+  .star{cursor:pointer;font-size:18px;opacity:0.6}
+  .star.active{color:gold;opacity:1}
+  .small{font-size:13px;color:var(--muted)}
+  .progress{height:8px;background:rgba(255,255,255,0.02);border-radius:8px;overflow:hidden;margin-top:8px}
+  .progress > i{display:block;height:100%;background:linear-gradient(90deg,#00d084,#00a86b);width:0%}
+  .footer{margin-top:10px;color:var(--muted);font-size:13px}
+  @media (max-width:720px){.controls{flex-direction:column}}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>RSI Scanner — Very Oversold (<20) / Very Overbought (>90)</h1>
+        <div class="small muted">Scan USDT market on Binance — lightweight C version</div>
+      </div>
+      <div class="small muted">Template C — trimmed UI</div>
+    </header>
+
+    <div class="card">
+      <div class="controls">
+        <div>
+          <label class="small muted">How many pairs to scan</label><br>
+          <input id="limitInput" type="number" value="50" min="1" max="500" />
+        </div>
+
+        <div>
+          <label class="small muted">Interval (klines)</label><br>
+          <select id="interval">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m" selected>15m</option>
+            <option value="1h">1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+          </select>
+        </div>
+
+        <div>
+          <label class="small muted">RSI length</label><br>
+          <input id="rsiLen" type="number" value="14" min="2" max="100" />
+        </div>
+
+        <div>
+          <label class="small muted">Auto refresh</label><br>
+          <input id="autoRefresh" type="checkbox" /> <input id="refreshSeconds" type="number" value="30" min="5" style="width:80px" />
+          <div class="small muted">seconds</div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;justify-content:flex-end">
+          <div style="display:flex;gap:8px">
+            <button id="btnStart">START</button>
+            <button id="btnStop" disabled>STOP</button>
+          </div>
+          <div class="small muted" style="margin-top:6px">Concurrency limit built-in to avoid rate limits</div>
+        </div>
+      </div>
+
+      <div class="progress" aria-hidden>
+        <i id="progBar"></i>
+      </div>
+
+      <table id="resultTable" aria-live="polite">
+        <thead>
+          <tr>
+            <th style="width:48px">★</th>
+            <th>Pair</th>
+            <th>RSI</th>
+            <th>Status</th>
+            <th class="small muted">Last Price</th>
+            <th class="small muted">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+
+      <div class="footer">
+        Notes: Uses Binance public API. If you scan many pairs rapidly, Binance may throttle requests. Use a larger interval or bigger concurrency delay if needed.
+      </div>
+    </div>
+  </div>
+
+<script>
+/*
+  RSI Scanner — Version C (UI trimmed)
+  - Scans N USDT pairs from Binance
+  - Computes RSI for klines interval
+  - Marks Very Oversold (RSI < 20) and Very Overbought (RSI > 90)
+  - Star favorites stored in localStorage
+  - Concurrency limit to avoid rate limits
+*/
+
+const btnStart = document.getElementById('btnStart');
+const btnStop  = document.getElementById('btnStop');
+const tbody    = document.getElementById('tbody');
+const progBar  = document.getElementById('progBar');
+
+let abortController = null;
+let autoTimer = null;
+let scanning = false;
+
+const CONCURRENCY = 10;        // parallel requests
+const BINANCE_BASE = 'https://api.binance.com';
+const FAVORITE_KEY = 'rsi_scanner_favs_v1';
+
+// helpers
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+function getFavs(){ try{ return JSON.parse(localStorage.getItem(FAVORITE_KEY)||'[]') }catch(e){return []} }
+function setFavs(arr){ localStorage.setItem(FAVORITE_KEY, JSON.stringify(arr)) }
+
+function calcRSI(closes, len=14){
+  // Wilder RSI smoothing using simple average for first window
+  if(!closes || closes.length <= len) return NaN;
+  let gains = 0, losses = 0;
+  for(let i = 1; i <= len; i++){
+    const diff = closes[closes.length - i] - closes[closes.length - i - 1];
+    if(diff >= 0) gains += diff; else losses -= diff;
+  }
+  const avgGain = gains / len;
+  const avgLoss = losses / len || 0.000001;
+  const rs = avgGain / avgLoss;
+  return 100 - (100 / (1 + rs));
+}
+
+async function fetchSymbols(){
+  const res = await fetch(BINANCE_BASE + '/api/v3/ticker/price');
+  const data = await res.json();
+  // Filter USDT spot pairs and remove BUSD/USDC pairs if desired
+  const pairs = data.map(d=>d.symbol).filter(s=>s.endsWith('USDT'));
+  return pairs;
+}
+
+async function fetchKlines(symbol, interval, limit=100){
+  // returns array of close prices
+  const url = `${BINANCE_BASE}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+  const r = await fetch(url);
+  if(!r.ok) throw new Error('klines failed '+r.status);
+  const data = await r.json();
+  return data.map(k => parseFloat(k[4]));
+}
+
+async function fetchPrice(symbol){
+  const r = await fetch(BINANCE_BASE + '/api/v3/ticker/price?symbol=' + symbol);
+  if(!r.ok) return NaN;
+  const j = await r.json();
+  return parseFloat(j.price);
+}
+
+function renderRow(pairInfo){
+  const favs = getFavs();
+  const isFav = favs.includes(pairInfo.pair);
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td><span class="star ${isFav ? 'active' : ''}" data-pair="${pairInfo.pair}">☆</span></td>
+    <td><strong>${pairInfo.pair}</strong></td>
+    <td>${isNaN(pairInfo.rsi) ? '—' : pairInfo.rsi.toFixed(2)}</td>
+    <td>${pairInfo.status === 'oversold' ? `<span class="status-oversold">VERY OVERSOLD</span>` : pairInfo.status === 'overbought' ? `<span class="status-overbought">VERY OVERBOUGHT</span>` : `<span class="small muted">Normal</span>`}</td>
+    <td class="small muted">${isNaN(pairInfo.price) ? '—' : pairInfo.price}</td>
+    <td><a href="https://www.binance.com/en/trade/${pairInfo.pair}" target="_blank" class="small muted">Open</a></td>
+  `;
+  // star handler
+  tr.querySelector('.star').addEventListener('click', (e)=>{
+    const p = e.currentTarget.dataset.pair;
+    const arr = getFavs();
+    if(arr.includes(p)){
+      const idx = arr.indexOf(p); arr.splice(idx,1);
+      e.currentTarget.classList.remove('active');
+    } else {
+      arr.push(p); e.currentTarget.classList.add('active');
+    }
+    setFavs(arr);
+  });
+  return tr;
+}
+
+async function workerPool(items, workerFn, concurrency=CONCURRENCY, onProgress=null){
+  let i = 0;
+  const results = [];
+  const pool = new Array(concurrency).fill(0).map(async ()=>{
+    while(true){
+      if(abortController && abortController.signal.aborted) break;
+      const idx = i++;
+      if(idx >= items.length) break;
+      try{
+        const res = await workerFn(items[idx], idx);
+        results[idx] = res;
+      } catch(err){
+        results[idx] = { error: err.message || '' };
+      }
+      if(onProgress) onProgress(idx+1, items.length);
+      // small throttle to be friendly to API
+      await sleep(80);
+    }
+  });
+  await Promise.all(pool);
+  return results;
+}
+
+function updateProgress(done, total){
+  const pct = Math.round((done/total)*100);
+  progBar.style.width = pct + '%';
+}
+
+async function scanOnce(limit, interval, rsiLen){
+  const symbols = await fetchSymbols();
+  const toScan = symbols.slice(0, limit);
+  tbody.innerHTML = '';
+  progBar.style.width = '0%';
+
+  const results = await workerPool(toScan, async (pair)=>{
+    // check abort
+    if(abortController && abortController.signal.aborted) throw new Error('aborted');
+    try{
+      const closes = await fetchKlines(pair, interval, Math.max(rsiLen+5, 50));
+      const rsi = calcRSI(closes, rsiLen);
+      const price = await fetchPrice(pair);
+      let status = 'normal';
+      if(!isNaN(rsi)){
+        if(rsi < 20) status = 'oversold';
+        else if(rsi > 90) status = 'overbought';
+      }
+      return { pair, rsi, status, price };
+    } catch(e){
+      return { pair, error: e.message };
+    }
+  }, CONCURRENCY, updateProgress);
+
+  // render sorted: favorites first, then oversold, then overbought, then others
+  const favs = getFavs();
+  const good = results.filter(r=>!r.error).map(r=>r);
+  good.sort((a,b)=>{
+    const fa = favs.includes(a.pair) ? 1:0;
+    const fb = favs.includes(b.pair) ? 1:0;
+    if(fa !== fb) return fb - fa;
+    // oversold first
+    const score = (x)=> x.status === 'oversold' ? 2 : x.status === 'overbought' ? 1 : 0;
+    return score(b) - score(a);
+  });
+
+  for(const r of good){
+    const row = renderRow(r);
+    tbody.appendChild(row);
+  }
+
+  // show errors (if any) in bottom rows
+  const errs = results.filter(x=>x && x.error);
+  for(const e of errs){
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td></td><td>${e.pair}</td><td colspan="4" class="small muted">Error: ${e.error}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function startAuto(){
+  const limit = parseInt(document.getElementById('limitInput').value || '50');
+  const interval = document.getElementById('interval').value;
+  const rsiLen = parseInt(document.getElementById('rsiLen').value || '14');
+  const auto = document.getElementById('autoRefresh').checked;
+  const secs = Math.max(5, parseInt(document.getElementById('refreshSeconds').value||'30'));
+
+  // abort previous
+  if(abortController){
+    try{ abortController.abort(); }catch(e){}
+  }
+  abortController = new AbortController();
+
+  (async ()=>{
+    scanning = true;
+    btnStart.disabled = true;
+    btnStop.disabled = false;
+    try{
+      await scanOnce(limit, interval, rsiLen);
+      if(auto && !abortController.signal.aborted){
+        autoTimer = setInterval(()=> {
+          if(abortController.signal.aborted) return;
+          scanOnce(limit, interval, rsiLen).catch(()=>{});
+        }, secs*1000);
+      }
+    } catch(err){
+      console.error('scan error', err);
+    }
+  })();
+}
+
+function stopAuto(){
+  if(abortController){
+    try{ abortController.abort(); }catch(e){}
+  }
+  if(autoTimer){ clearInterval(autoTimer); autoTimer = null; }
+  scanning = false;
+  btnStart.disabled = false;
+  btnStop.disabled = true;
+  progBar.style.width = '0%';
+}
+
+// Bind
+btnStart.addEventListener('click', startAuto);
+btnStop.addEventListener('click', stopAuto);
+
+// Auto-start small scan on load (optional)
+window.addEventListener('load', ()=> {
+  // load favorites CSS state (no scan)
+});
+</script>
+</body>
+</html>
